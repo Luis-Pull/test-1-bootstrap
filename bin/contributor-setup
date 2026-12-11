@@ -1,0 +1,1042 @@
+#!/usr/bin/env bash
+#
+# Prepares this computer and this clone to contribute to the repository:
+# installs the tools that the repository needs and the computer lacks,
+# verifies the Git identity, makes Git sign the commits of this clone and
+# enables the hooks of the repository in it. In a repository that has the
+# file .postgres-version, it also creates the database of the tests in the
+# Postgres of this computer. Then it leaves the application of the repository
+# ready to run in this clone: its packages of PHP, with composer.json; its
+# file .env, its key and its database, migrated, with artisan; its packages
+# of Node and its front end, built, with package.json. At the end, it shows
+# the command that starts the application, when the repository has one.
+#
+# Usage: bin/contributor-setup [--yes] [<public SSH key>]
+#
+# The public SSH key signs the commits. Without the argument, it is
+# ~/.ssh/id_ed25519.pub. A computer that already signs, or that already has a
+# signing key, keeps its key.
+#
+# What the repository needs, the script reads from its files: Git, the
+# GitHub CLI and gitleaks, always; PHP, of the version of .php-version;
+# Composer, with composer.json; Node and npm, with package.json; Postgres,
+# of the version of .postgres-version. What the computer lacks, the script
+# installs, on macOS with Homebrew, and on Ubuntu 24.04 or 26.04, also
+# inside WSL on Windows, with apt. It installs nothing before it shows the
+# list and you answer yes, in a terminal: --yes is that answer, for a
+# computer that nobody attends. Anywhere else, it stops at the first thing
+# that is missing, and says which one.
+#
+# Everything that can be verified is verified before anything is changed.
+# What only you can decide is not done for you: the script stops and shows
+# the command to run.
+#
+# The script changes the configuration of this clone, never the global
+# configuration of Git, and it registers the signing key in your GitHub
+# account. In your Postgres, it only creates the database "testing" and the
+# one of development that your file .env names, when they are missing, and on
+# Ubuntu, a role with your name, when it is missing. It never replaces a file
+# .env, or a key of the application, that the clone already has.
+
+set -euo pipefail
+
+fail() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+warn() {
+  printf 'warning: %s\n' "$1" >&2
+}
+
+# The answer to the question of this script, given before it: for a computer that nobody attends.
+original=("$@")
+assume_yes=''
+
+if [ "${1:-}" = --yes ]; then
+  assume_yes=yes
+  shift
+fi
+
+# Somebody can answer a question, and sees it.
+interactive=''
+[ -t 0 ] && [ -t 1 ] && interactive=yes
+
+# --- This computer -----------------------------------------------------------
+
+# Where the script installs: macOS, with Homebrew, and the versions of Ubuntu
+# with long support, with apt. Ubuntu inside WSL is Ubuntu.
+platform=other
+
+case $(uname -s) in
+  Darwin) platform=macos ;;
+  Linux)
+    # The file of the system that names it: another one only for the tests of the tool.
+    release=${CONTRIBUTOR_SETUP_OS_RELEASE:-/etc/os-release}
+
+    if [ -r "$release" ]; then
+      case $(. "$release" && echo "${ID:-}:${VERSION_ID:-}") in
+        ubuntu:24.04 | ubuntu:26.04) platform=ubuntu ;;
+      esac
+    fi
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    fail 'This script does not prepare Windows itself: it prepares Ubuntu inside WSL. In PowerShell, run: wsl --install -d Ubuntu-24.04. Then open Ubuntu, clone the repository inside it, and run this script there.'
+    ;;
+esac
+
+# How a tool that is missing gets installed, for the message that says so.
+install_hint() {
+  case $platform in
+    macos) echo "Run: brew $2 $1" ;;
+    ubuntu) echo 'Run this script in a terminal: it installs it, after you answer yes.' ;;
+    *) echo 'Install it, and then run this script again.' ;;
+  esac
+}
+
+# The folder of this script is bin, in the root of its clone.
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+# Where Homebrew installs, when this terminal has it.
+brew_prefix=''
+
+if [ "$platform" = macos ] && command -v brew >/dev/null; then
+  brew_prefix=$(brew --prefix)
+fi
+
+# Gives to this script the Homebrew that is installed and that the PATH of the
+# terminal lacks, and what it installed. Fails when no Homebrew is installed.
+find_homebrew() {
+  local prefix
+
+  for prefix in /opt/homebrew /usr/local; do
+    if [ -x "$prefix/bin/brew" ]; then
+      eval "$("$prefix/bin/brew" shellenv)"
+      export CONTRIBUTOR_SETUP_BREW="$prefix/bin/brew"
+
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# Asks the Postgres of this computer: the one that psql reaches by default,
+# on the local socket and the port 5432. It never waits for a password, and it
+# ignores the file ~/.psqlrc. The answer is what psql writes to its standard
+# output, and nothing else: a warning of the server is not a value.
+query() {
+  psql --no-psqlrc --no-password --no-align --tuples-only --quiet --dbname postgres --command "$1"
+}
+
+# The version of PHP of the repository, like 8.5, and the major version of its
+# Postgres, like 18: empty when the repository has no file for it.
+php_wanted=''
+postgres=''
+
+if [ -f "$here/.php-version" ]; then
+  php_wanted=$(tr -d '[:space:]' < "$here/.php-version" | sed -E 's/^([0-9]+\.[0-9]+)\.[0-9]+$/\1/')
+
+  [[ "$php_wanted" =~ ^[0-9]+\.[0-9]+$ ]] \
+    || fail 'The file .php-version must have a version of PHP and nothing else, like 8.5. Ask an admin of the repository to correct it.'
+fi
+
+if [ -f "$here/.postgres-version" ]; then
+  postgres=$(tr -d '[:space:]' < "$here/.postgres-version")
+
+  [[ "$postgres" =~ ^[1-9][0-9]{0,2}$ ]] \
+    || fail 'The file .postgres-version must have the major version of Postgres and nothing else, like 18. Ask an admin of the repository to correct it.'
+
+  # The variables of the terminal that say where the server is, like the ones
+  # of another project, are not followed: with them, this script could create
+  # the database on a server that is not of this computer. The ones that say
+  # who connects, like PGUSER, PGPASSWORD and PGPASSFILE, are kept: a server
+  # of this computer can ask for them. PGDATABASE needs nothing: the option
+  # --dbname wins over it.
+  unset PGHOST PGHOSTADDR PGPORT PGSERVICE
+fi
+
+# The version of the command php, like 8.5, or nothing.
+php_version() {
+  php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true
+}
+
+# Succeeds when the command php is one that this script can replace: the one
+# of Homebrew, or the one of apt. The PHP of another tool, like Herd, is
+# changed with that tool.
+php_is_replaceable() {
+  case $platform:$(command -v php) in
+    macos:"$brew_prefix"/*) [ -n "$brew_prefix" ] ;;
+    ubuntu:/usr/bin/php) true ;;
+    *) false ;;
+  esac
+}
+
+# The services of Postgres of Homebrew that run, of another version. Homebrew
+# can color the state of a service, also when nobody looks at it.
+other_brew_postgres() {
+  HOMEBREW_NO_COLOR=1 brew services list 2>/dev/null \
+    | awk -v own="postgresql@$postgres" '$1 ~ /^postgresql(@[0-9]+)?$/ && $1 != own && $2 ~ /started/ { print $1 }'
+}
+
+# --- What this computer lacks ------------------------------------------------
+
+# What the script is about to do, for the person, the function that does each
+# thing, in their order, and what the person must know before the answer.
+plan=()
+steps=()
+cautions=()
+
+add() {
+  plan+=("$1")
+  steps+=("$2")
+}
+
+sudo_note=''
+[ "$platform" != ubuntu ] || sudo_note=' sudo asks for your password.'
+
+if [ "$platform" = macos ] && [ -z "$brew_prefix" ]; then
+  add 'Install Homebrew, which installs the rest: its installer asks for the password of this computer, and can take several minutes' install_homebrew
+fi
+
+if ! git --version >/dev/null 2>&1 \
+  || ! git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/' | { read -r major minor && { [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 34 ]; }; }; }; then
+  add 'Install Git 2.34 or later' install_git
+fi
+
+command -v gh >/dev/null || add 'Install the GitHub CLI (gh)' install_gh
+
+if ! command -v gitleaks >/dev/null || ! gitleaks git --help >/dev/null 2>&1; then
+  add 'Install gitleaks 8.19 or later, which the pre-commit hook of the repository runs' install_gitleaks
+fi
+
+need_php() {
+  [ -n "$php_wanted" ] || return 0
+
+  local current
+  current=$(php_version)
+
+  [ "$current" != "$php_wanted" ] || return 0
+
+  if ! command -v php >/dev/null; then
+    add "Install PHP $php_wanted, the version of the repository (.php-version)" install_php
+  elif php_is_replaceable; then
+    add "Install PHP $php_wanted, the version of the repository (.php-version), and make it the command php, in the place of PHP ${current:-of an unknown version}" install_php
+    cautions+=("The command php of this computer becomes PHP $php_wanted: the other projects of this computer run on it from then on.")
+  fi
+}
+
+need_composer() {
+  if [ -f "$here/composer.json" ] && ! command -v composer >/dev/null; then
+    add 'Install Composer' install_composer
+  fi
+}
+
+# Composer of Homebrew brings the last PHP with it: the PHP of the repository is linked after it. The one of Ubuntu is installed with PHP.
+if [ "$platform" = macos ]; then
+  need_composer
+  need_php
+else
+  need_php
+  need_composer
+fi
+
+if [ -f "$here/package.json" ] && { ! command -v node >/dev/null || ! command -v npm >/dev/null; }; then
+  add 'Install Node, with npm' install_node
+fi
+
+# The Postgres of this computer: absent (no client), down (no server
+# answers), role (a server answers, and has no role for you), other (the
+# server is of another version) or ok.
+postgres_state=ok
+postgres_running=''
+
+if [ -n "$postgres" ]; then
+  if ! command -v psql >/dev/null; then
+    postgres_state=absent
+  elif answer=$(query 'SHOW server_version_num' 2>&1); then
+    if [[ "$answer" =~ ^[0-9]+$ ]] && [ $((10#$answer / 10000)) -ne "$postgres" ]; then
+      postgres_state=other
+      postgres_running=$((10#$answer / 10000))
+    fi
+  elif [[ "$answer" == *'role "'*'" does not exist'* ]]; then
+    postgres_state=role
+  else
+    postgres_state=down
+  fi
+
+  stopped="its databases stay in its files, and no server serves them: the projects of this computer that use them stop connecting, and nothing is copied to Postgres $postgres."
+
+  case $platform:$postgres_state in
+    *:ok) ;;
+    macos:absent | macos:down)
+      add "Install Postgres $postgres, the version of the repository (.postgres-version), and start it" install_postgres
+
+      for other in $(other_brew_postgres); do
+        cautions+=("The service $other of Homebrew is stopped: $stopped")
+      done
+      ;;
+    macos:other)
+      # Only a server that Homebrew started is stopped here.
+      if [ -n "$(other_brew_postgres)" ]; then
+        add "Stop Postgres $postgres_running, and install and start Postgres $postgres, the version of the repository (.postgres-version), in its place" install_postgres
+        cautions+=("Postgres $postgres_running is stopped: $stopped")
+      fi
+      ;;
+    ubuntu:other)
+      add "Stop Postgres $postgres_running, and install and start Postgres $postgres, the version of the repository (.postgres-version), in its place, on the port 5432" install_postgres
+      cautions+=("Postgres $postgres_running is stopped: $stopped")
+      ;;
+    ubuntu:*)
+      add "Install Postgres $postgres, the version of the repository (.postgres-version), start it on the port 5432, and create in it a role with your name and the password \"postgres\", when it has none" install_postgres
+
+      # The clusters of another version that have the port, running or not.
+      while read -r version name port rest; do
+        if [ "$version" != "$postgres" ] && [ "$port" = 5432 ]; then
+          cautions+=("The cluster $version/$name of Postgres, which has the port 5432, is stopped, and does not start with the computer any more: $stopped")
+        fi
+      done < <(pg_lsclusters --no-header 2>/dev/null || true)
+      ;;
+  esac
+fi
+
+# --- Installation: what each step does ---------------------------------------
+
+apt_updated=''
+
+apt_install() {
+  if [ -z "$apt_updated" ]; then
+    sudo apt-get update
+    apt_updated=yes
+  fi
+
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+}
+
+# Installs the formula, or upgrades the one that is installed.
+brew_install() {
+  if brew list --versions "$1" >/dev/null 2>&1; then
+    brew upgrade "$1"
+  else
+    brew install "$1"
+  fi
+}
+
+install_homebrew() {
+  local installer
+  installer=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)
+
+  if [ -n "$interactive" ]; then
+    /bin/bash -c "$installer"
+  else
+    NONINTERACTIVE=1 /bin/bash -c "$installer"
+  fi
+
+  find_homebrew && return 0
+
+  fail 'Homebrew was installed, and its command brew is not where it is expected. Follow what its installer said, and then run this script again.'
+}
+
+install_git() {
+  case $platform in
+    macos) brew_install git ;;
+    ubuntu) apt_install git ;;
+  esac
+}
+
+install_gh() {
+  case $platform in
+    macos) brew_install gh ;;
+    ubuntu) apt_install gh ;;
+  esac
+}
+
+# The version of gitleaks that the check "Secret detection" of the repository
+# runs, and the SHA-256 of its archive for each processor: Ubuntu packages an
+# earlier one, which the hook cannot run.
+gitleaks_version=8.30.1
+gitleaks_x64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+gitleaks_arm64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+
+install_gitleaks() {
+  if [ "$platform" = macos ]; then
+    brew_install gitleaks
+
+    return 0
+  fi
+
+  local processor sum folder archive
+
+  case $(uname -m) in
+    x86_64) processor=x64 sum=$gitleaks_x64 ;;
+    aarch64 | arm64) processor=arm64 sum=$gitleaks_arm64 ;;
+    *) fail "gitleaks is not installed here for the processor $(uname -m). Install gitleaks 8.19 or later, and then run this script again." ;;
+  esac
+
+  command -v curl >/dev/null || apt_install curl ca-certificates
+
+  folder=$(mktemp -d)
+  archive="gitleaks_${gitleaks_version}_linux_${processor}.tar.gz"
+
+  curl -fsSL -o "$folder/$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/${archive}"
+  echo "$sum  $folder/$archive" | sha256sum --check --quiet \
+    || fail "The archive of gitleaks that was downloaded is not the one that is expected: nothing of it was installed."
+  tar -xzf "$folder/$archive" -C "$folder" gitleaks
+  sudo install -m 0755 "$folder/gitleaks" /usr/local/bin/gitleaks
+  rm -rf "$folder"
+}
+
+install_php() {
+  if [ "$platform" = macos ]; then
+    brew_install "php@$php_wanted"
+
+    # One formula of PHP is the command php.
+    for formula in $(brew list --formula | grep -E '^php(@[0-9.]+)?$' || true); do
+      brew unlink "$formula" >/dev/null
+    done
+
+    brew link --overwrite --force "php@$php_wanted"
+
+    return 0
+  fi
+
+  # Ubuntu packages one version of PHP: the others come from the archive of
+  # Ondrej Sury, who maintains the packages of PHP of Debian and of Ubuntu.
+  apt_install software-properties-common
+  sudo add-apt-repository -y ppa:ondrej/php
+  apt_updated=''
+
+  # With the extensions that an application of Laravel on Postgres uses.
+  apt_install "php$php_wanted-cli" "php$php_wanted-mbstring" "php$php_wanted-xml" "php$php_wanted-curl" \
+    "php$php_wanted-zip" "php$php_wanted-bcmath" "php$php_wanted-intl" "php$php_wanted-pgsql" "php$php_wanted-sqlite3" unzip
+  sudo update-alternatives --set php "/usr/bin/php$php_wanted"
+}
+
+install_composer() {
+  if [ "$platform" = macos ]; then
+    brew_install composer
+
+    return 0
+  fi
+
+  command -v php >/dev/null || apt_install php-cli unzip
+  command -v curl >/dev/null || apt_install curl ca-certificates
+
+  # The installer of Composer, verified as getcomposer.org says.
+  local folder
+  folder=$(mktemp -d)
+
+  curl -fsSL -o "$folder/installer.sig" https://composer.github.io/installer.sig
+  curl -fsSL -o "$folder/composer-setup.php" https://getcomposer.org/installer
+  [ "$(php -r 'echo hash_file("sha384", $argv[1]);' "$folder/composer-setup.php")" = "$(tr -d '[:space:]' < "$folder/installer.sig")" ] \
+    || fail 'The installer of Composer that was downloaded is not the one that is expected: nothing of it was installed.'
+  sudo php "$folder/composer-setup.php" --quiet --install-dir=/usr/local/bin --filename=composer
+  rm -rf "$folder"
+}
+
+install_node() {
+  if [ "$platform" = macos ]; then
+    brew_install node
+
+    return 0
+  fi
+
+  command -v curl >/dev/null || apt_install curl ca-certificates
+
+  # Ubuntu packages an earlier Node: the version with long support comes from NodeSource, as nodejs.org says.
+  curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
+  apt_updated=''
+  apt_install nodejs
+}
+
+# Waits until the server answers the given command, for a minute at most.
+wait_for_postgres() {
+  local waited=0
+
+  until "$@" >/dev/null 2>&1; do
+    [ "$waited" -lt 60 ] || fail "Postgres $postgres was started, and it does not answer after a minute. Read what it says, and then run this script again."
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+install_postgres() {
+  if [ "$platform" = macos ]; then
+    for other in $(other_brew_postgres); do
+      brew services stop "$other"
+    done
+
+    brew list --versions "postgresql@$postgres" >/dev/null 2>&1 || brew install "postgresql@$postgres"
+
+    # The client of one version is the command psql.
+    for formula in $(brew list --formula | grep -E '^postgresql(@[0-9]+)?$' || true); do
+      brew unlink "$formula" >/dev/null
+    done
+
+    brew link --overwrite --force "postgresql@$postgres"
+    brew services restart "postgresql@$postgres"
+    wait_for_postgres query 'SELECT 1'
+
+    return 0
+  fi
+
+  if ! [ -x "/usr/lib/postgresql/$postgres/bin/postgres" ]; then
+    # Ubuntu packages one version of Postgres: the others come from the archive of postgresql.org.
+    apt_install postgresql-common ca-certificates curl
+    sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+    apt_updated=''
+    apt_install "postgresql-$postgres"
+  fi
+
+  # A cluster of another version that has the port 5432 is stopped, and does not start with the computer.
+  local version name port rest user
+
+  while read -r version name port rest; do
+    if [ "$version" != "$postgres" ] && [ "$port" = 5432 ]; then
+      sudo pg_ctlcluster "$version" "$name" stop </dev/null || true
+      echo manual | sudo tee "/etc/postgresql/$version/$name/start.conf" >/dev/null
+    fi
+  done < <(pg_lsclusters --no-header)
+
+  pg_lsclusters --no-header | grep -q "^$postgres  *main " || sudo pg_createcluster "$postgres" main
+  sudo pg_conftool "$postgres" main set port 5432
+  sudo pg_ctlcluster "$postgres" main restart
+  wait_for_postgres sudo -u postgres psql --port 5432 --no-psqlrc --tuples-only --no-align --command 'SELECT 1'
+
+  # Ubuntu lets a role in through the local socket by its name, and through
+  # 127.0.0.1, where an application connects, by its password.
+  user=$(id -un)
+
+  if [ "$(sudo -u postgres psql --port 5432 --no-psqlrc --tuples-only --no-align --command "SELECT 1 FROM pg_roles WHERE rolname = '$user'")" != 1 ]; then
+    sudo -u postgres psql --port 5432 --no-psqlrc --quiet --command "CREATE ROLE \"$user\" LOGIN CREATEDB PASSWORD 'postgres'"
+    export CONTRIBUTOR_SETUP_ROLE="$user"
+  fi
+}
+
+# --- Installation ------------------------------------------------------------
+
+if [ "${#steps[@]}" -gt 0 ] && [ "$platform" != other ] && { [ -n "$interactive" ] || [ -n "$assume_yes" ]; }; then
+  # A Homebrew that the terminal does not find has installed things that it does not find either: from the start, with them.
+  if [ "$platform" = macos ] && [ -z "$brew_prefix" ] && find_homebrew; then
+    exec "$0" ${original[@]+"${original[@]}"}
+  fi
+
+  # The second time: what was installed did not give the computer what it lacks.
+  if [ -n "${CONTRIBUTOR_SETUP_INSTALLED:-}" ]; then
+    printf 'error: This script installed what the computer lacked, and the computer still lacks this:\n' >&2
+    printf '  - %s\n' "${plan[@]}" >&2
+    fail 'Read what the installation said, above, and then run this script again.'
+  fi
+
+  echo 'This computer lacks what this repository needs. This script is about to:'
+  printf '  - %s\n' "${plan[@]}"
+
+  if [ "${#cautions[@]}" -gt 0 ]; then
+    echo
+    printf 'warning: %s\n' "${cautions[@]}"
+  fi
+
+  echo
+
+  if [ -z "$assume_yes" ]; then
+    printf 'Do it?%s [y/N] ' "$sudo_note"
+    read -r answer || answer=''
+
+    case $answer in
+      y | Y | yes | Yes | YES) ;;
+      *) fail 'Nothing was installed, and nothing was changed.' ;;
+    esac
+  fi
+
+  for step in "${steps[@]}"; do
+    "$step"
+  done
+
+  # From the start, with what the computer has now.
+  export CONTRIBUTOR_SETUP_INSTALLED=1
+  exec "$0" ${original[@]+"${original[@]}"}
+fi
+
+# --- Tools -------------------------------------------------------------------
+
+command -v git >/dev/null || fail "Git is not installed. $(install_hint git install)"
+
+# Git signs commits with an SSH key since the version 2.34.
+read -r major minor < <(git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')
+
+if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 34 ]; }; then
+  fail "Git 2.34 or later is required, and this is $major.$minor. $(install_hint git upgrade)"
+fi
+
+command -v gh >/dev/null || fail "The GitHub CLI is not installed. $(install_hint gh install)"
+
+if ! gh auth status >/dev/null 2>&1; then
+  [ -n "$interactive" ] || fail 'The GitHub CLI has no session. Run: gh auth login'
+
+  # With the scope that registers the signing key, below.
+  echo 'The GitHub CLI has no session: it opens one now, in your account of GitHub.'
+  gh auth login --hostname github.com --git-protocol https --web --scopes admin:ssh_signing_key \
+    || fail 'The GitHub CLI has no session. Run: gh auth login'
+fi
+
+# The pre-commit hook of the repository rejects every commit without gitleaks.
+command -v gitleaks >/dev/null || fail "gitleaks is not installed. $(install_hint gitleaks install)"
+gitleaks git --help >/dev/null 2>&1 || fail "gitleaks 8.19 or later is required. $(install_hint gitleaks upgrade)"
+
+echo 'Git, the GitHub CLI and gitleaks are ready.'
+
+# What the application of the repository runs on.
+if [ -n "$php_wanted" ]; then
+  current=$(php_version)
+
+  if [ "$current" != "$php_wanted" ]; then
+    has="the command php of this computer is PHP ${current:-of an unknown version} ($(command -v php || true))"
+    command -v php >/dev/null || has='PHP is not installed'
+
+    if command -v php >/dev/null && ! php_is_replaceable; then
+      fail "This repository runs on PHP $php_wanted (.php-version), and $has. This script does not replace that PHP: make PHP $php_wanted the command php with the tool that installed it, like Herd, and then run this script again."
+    fi
+
+    fail "This repository runs on PHP $php_wanted (.php-version), and $has. $(install_hint "php@$php_wanted" install)"
+  fi
+
+  echo "PHP $php_wanted, the version of the repository (.php-version), is ready."
+fi
+
+if [ -f "$here/composer.json" ]; then
+  command -v composer >/dev/null || fail "This repository installs its packages of PHP with Composer, and Composer is not installed. $(install_hint composer install)"
+fi
+
+if [ -f "$here/package.json" ]; then
+  command -v node >/dev/null && command -v npm >/dev/null \
+    || fail "This repository builds its front end with Node and npm, and they are not installed. $(install_hint node install)"
+fi
+
+# --- This clone --------------------------------------------------------------
+
+# The folder of this script is bin, in the root of its clone.
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || root=''
+
+if [ -z "$root" ] || ! [ -f "$root/.githooks/pre-commit" ]; then
+  fail 'This script must be run as a file of its clone of the repository: bin/contributor-setup'
+fi
+
+# The configuration that Git applies to a commit of this clone: the system,
+# the global and the local ones, with the files that they include.
+config() {
+  git -C "$root" config "$@"
+}
+
+# --- Postgres ----------------------------------------------------------------
+
+# A repository whose tests run on Postgres has the file .postgres-version,
+# with the major version, like 18. The tests run on this computer against a
+# server of that version, as the check of the pull request does, and in the
+# database "testing", never in the one of development. Without the file, the
+# repository asks nothing of Postgres.
+create_database=''
+role=''
+
+if [ -n "$postgres" ]; then
+  # Any system: the version and where the server listens. Then, how.
+  needs="Postgres $postgres must listen on this computer, on the port 5432."
+  install="On macOS, run: brew install postgresql@$postgres && brew services start postgresql@$postgres"
+  install_client="On macOS, run: brew install postgresql@$postgres && brew link postgresql@$postgres && brew services start postgresql@$postgres"
+
+  if [ "$platform" = ubuntu ]; then
+    install='Run this script in a terminal: it installs it and starts it, after you answer yes.'
+    install_client=$install
+  fi
+
+  command -v psql >/dev/null \
+    || fail "This repository runs its tests on Postgres $postgres (.postgres-version), and psql, the client of Postgres, is not installed. Install Postgres $postgres and start it: $needs $install_client"
+
+  # What psql says of a problem, apart from its answer.
+  problems=$(mktemp)
+  trap 'rm -f "$problems"' EXIT
+
+  # The number of the version of the server, like 180001 for 18.1.
+  number=$(query 'SHOW server_version_num' 2>"$problems") \
+    || fail "This repository runs its tests on Postgres $postgres (.postgres-version), and no server of Postgres answers on this computer: $(<"$problems")
+Start Postgres $postgres: $needs $install"
+
+  [[ "$number" =~ ^[0-9]+$ ]] || fail "The server of Postgres of this computer does not say its version: $number"
+
+  running=$((10#$number / 10000))
+
+  [ "$running" -eq "$postgres" ] \
+    || fail "This repository runs its tests on Postgres $postgres (.postgres-version), and the server of this computer is Postgres $running. Stop that server, and start Postgres $postgres in its place: $needs $install"
+
+  exists=$(query "SELECT 1 FROM pg_database WHERE datname = 'testing'" 2>"$problems") \
+    || fail "Postgres $postgres cannot list its databases: $(<"$problems")"
+
+  [ "$exists" = 1 ] || create_database=yes
+
+  # The role of this connection: the one that creates the database.
+  role=$(query 'SELECT current_user' 2>"$problems") \
+    || fail "Postgres $postgres does not say the role of this connection: $(<"$problems")"
+fi
+
+# --- Git identity ------------------------------------------------------------
+
+name=$(config user.name || true)
+email=$(config user.email || true)
+
+[ -n "$name" ] || fail 'Git has no name for your commits. Run: git config --global user.name "<your name>"'
+[ -n "$email" ] || fail 'Git has no email address for your commits. Run: git config --global user.email "<an email address of your GitHub account>"'
+
+echo "Git identity: $name <$email>."
+
+# --- Commit signing: what to do ------------------------------------------------
+
+# Succeeds when the file is a public SSH key, and not a private one.
+is_public_key() {
+  [ -f "$1" ] && head -n 1 "$1" \
+    | grep -qE '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]+=*( |$)'
+}
+
+signs=$(config --type=bool commit.gpgsign 2>/dev/null || true)
+current=$(config user.signingkey || true)
+argument=${1:-}
+
+# An empty argument is not "no argument": the default key must not be taken by mistake.
+[ $# -eq 0 ] || [ -n "$argument" ] || fail 'The argument is empty. Pass the file of a public SSH key, or no argument.'
+
+# sign: keep (Git signs already), enable (with the key that Git has) or
+# configure (with an SSH key). key: the file of the public SSH key that signs.
+# public: its type and its key, as GitHub lists a signing key.
+key=''
+public=''
+
+if [ "$signs" = true ]; then
+  sign=keep
+elif [ -n "$current" ]; then
+  sign=enable
+else
+  sign=configure
+fi
+
+# A signing key that Git has is never replaced: the contributor changes it, with these commands.
+change='git config --local gpg.format ssh && git config --local user.signingkey'
+another="$change <another public SSH key>, and then this script again"
+
+if [ "$sign" != configure ] && [ -n "$argument" ]; then
+  warn "The key $argument is not used: Git already has a signing key, ${current:-the default one}, and this script never replaces it. To sign the commits of this clone with it, run: $change \"$argument\", and then this script again."
+fi
+
+if [ "$sign" = configure ]; then
+  key=${argument:-$HOME/.ssh/id_ed25519.pub}
+
+  [ -d "$key" ] && fail "$key is a folder, not a public SSH key. Pass the file of the public key: its name usually ends with .pub."
+  [ -f "$key" ] || fail "The SSH key $key does not exist. Create it with: ssh-keygen -t ed25519, or pass another public key as the argument."
+  is_public_key "$key" || fail "$key is not a public SSH key. Pass the public key: the name of its file usually ends with .pub."
+
+  key=$(cd "$(dirname "$key")" && pwd)/$(basename "$key")
+
+  # The call that Git makes for every commit. A key that cannot sign would
+  # make Git reject every commit of this clone.
+  problem=$(printf 'test' | ssh-keygen -Y sign -n git -f "$key" 2>&1 >/dev/null) \
+    || fail "The key $key cannot sign: $problem"
+fi
+
+if [ "$sign" != configure ]; then
+  # The signing that Git does for every commit, with the key and the program
+  # that it has: a key that cannot sign, like one that expired, one whose file
+  # is missing or one of a program that is not installed, makes Git reject
+  # every commit. The commit that is signed here belongs to no branch.
+  problem=$(git -C "$root" commit-tree -S "$(git -C "$root" mktree </dev/null)" -m 'Signing test' </dev/null 2>&1 >/dev/null) \
+    || fail "The signing key that Git has, ${current:-the default one}, cannot sign: $problem
+Repair the key, or sign the commits of this clone with another one: $another."
+fi
+
+# The public part of an SSH key that Git already has. Git accepts the file of
+# the public key, the file of the private key, and the key itself ("key::").
+unreadable=''
+
+if [ "$sign" != configure ] && [ "$(config gpg.format || true)" = ssh ]; then
+  # Git expands the "~" that starts a path of its configuration.
+  current=$(config --type=path user.signingkey || true)
+
+  case $current in
+    # The key itself: after "key::", or alone, as older versions of Git wrote it.
+    key::* | ssh-*\ * | ecdsa-*\ * | sk-*\ *)
+      public=$(printf '%s\n' "${current#key::}" | sed 's/^ *//' | cut -d ' ' -f 1,2)
+      ;;
+    *)
+      if is_public_key "$current"; then
+        key=$current
+      elif is_public_key "$current.pub"; then
+        key=$current.pub
+      elif [ -f "$current" ]; then
+        # Without a passphrase to ask for: a key that has one is not read here.
+        public=$(ssh-keygen -y -P '' -f "$current" 2>/dev/null | cut -d ' ' -f 1,2 || true)
+      fi
+      ;;
+  esac
+
+  [ -n "$key" ] || [ -n "$public" ] || unreadable=yes
+fi
+
+if [ -n "$key" ]; then
+  # The type and the key, without the comment that follows them.
+  public=$(head -n 1 "$key" | cut -d ' ' -f 1,2)
+fi
+
+# GitHub shows a commit as verified when its signing key is registered in the
+# account. Only an SSH key whose public part can be read is registered here.
+register=''
+
+if [ -n "$public" ]; then
+  registered=$(gh api user/ssh_signing_keys --paginate --jq '.[].key' 2>/dev/null) \
+    || fail 'The GitHub CLI cannot read your signing keys. Run: gh auth refresh --hostname github.com --scopes admin:ssh_signing_key'
+
+  if ! printf '%s\n' "$registered" | grep -qxF -- "$public"; then
+    register=yes
+  fi
+fi
+
+hooks=$(config --local core.hooksPath || true)
+
+# --- Changes -----------------------------------------------------------------
+
+case $sign in
+  configure)
+    config --local gpg.format ssh
+    config --local user.signingkey "$key"
+    config --local commit.gpgsign true
+    echo "Git signs the commits of this clone with $key."
+    ;;
+  enable)
+    config --local commit.gpgsign true
+    echo 'Git signs the commits of this clone with the signing key that it already has.'
+    ;;
+  keep)
+    echo 'Git already signs your commits.'
+    ;;
+esac
+
+# Where gitleaks is, for the hook: a graphical client of Git does not have the
+# PATH of this terminal.
+config --local hooks.gitleaks "$(command -v gitleaks)"
+
+if [ -n "$hooks" ] && [ "$hooks" != .githooks ]; then
+  # Hooks that another tool manages, like husky, are of the contributor.
+  warn "This clone runs the hooks of \"$hooks\" (core.hooksPath), and they are kept. To reject a commit with a secret on this computer, call .githooks/pre-commit from the pre-commit hook of that folder."
+else
+  # Git runs the hooks of one folder only. The pre-commit hook of the
+  # repository runs the other pre-commit hooks of the contributor itself.
+  for folder in "$(config --type=path core.hooksPath || true)" "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/hooks"; do
+    [ -n "$folder" ] && [ "$folder" != .githooks ] || continue
+
+    for hook in "$folder"/*; do
+      [ -f "$hook" ] && [ -x "$hook" ] || continue
+
+      case $(basename "$hook") in
+        pre-commit | *.sample) ;;
+        *) warn "The hook $hook does not run in this clone: Git runs here only the hooks of .githooks." ;;
+      esac
+    done
+  done
+
+  config --local core.hooksPath .githooks
+  echo 'The hooks of the repository are enabled in this clone.'
+fi
+
+# The database of the tests, in the Postgres that was verified above.
+if [ -n "$postgres" ]; then
+  verified="Postgres $postgres, the version of the repository (.postgres-version)"
+
+  if [ -n "$create_database" ]; then
+    problem=$(query 'CREATE DATABASE testing' 2>&1 >/dev/null) \
+      || fail "Postgres $postgres cannot create the database \"testing\", which the tests use: $problem
+Create it with a user that can, and then run this script again: createdb testing"
+    echo "Database \"testing\" created in $verified, for the tests."
+  else
+    echo "$verified, has the database \"testing\", for the tests."
+  fi
+fi
+
+# The last change of what a commit needs: GitHub can reject it. The clone
+# already signs and already runs the hooks, so a rejection leaves nothing half
+# done, and this script can run again.
+if [ -n "$register" ]; then
+  # The file of the public key, or the key itself through the standard input.
+  problem=$(printf '%s\n' "$public" | gh ssh-key add "${key:--}" --type signing --title "$(hostname -s)" 2>&1 >/dev/null) \
+    || fail "The signing key is not registered on GitHub: $problem
+This clone signs its commits and runs the hooks of the repository, but GitHub does not show the commits as verified, and does not merge them into the main branch, until the key ${key:-of your configuration of Git} is a signing key of your account.
+If the GitHub CLI lacks the scope, run: gh auth refresh --hostname github.com --scopes admin:ssh_signing_key, and then this script again.
+If GitHub does not accept this key, sign with another one: $another."
+  echo 'Signing key registered on GitHub.'
+elif [ -n "$public" ]; then
+  echo 'The signing key is registered on GitHub.'
+elif [ -n "$unreadable" ]; then
+  warn "This script cannot read the public part of the signing key $current, so it cannot tell whether GitHub has it. GitHub shows your commits as verified only when that key is a signing key of your account: https://github.com/settings/keys. To let this script register it, write its public part beside it: ssh-keygen -y -f \"$current\" > \"$current.pub\""
+fi
+
+# --- The application ---------------------------------------------------------
+
+# What the application of the repository needs to run in this clone, after
+# what a commit needs: a failure here leaves the clone ready to commit, and
+# this script can run again. Nothing that the clone already has is replaced.
+
+# Runs the command in the root of the clone.
+in_clone() {
+  (cd "$root" && "$@")
+}
+
+# The value of a variable of the file .env, without its quotes.
+env_value() {
+  sed -n "s/^$1=//p" "$root/.env" | tail -n 1 | tr -d '\r' | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
+}
+
+# Writes the value of a variable in the file .env. The value has no character
+# that sed reads as its own: the callers verify it.
+set_env() {
+  local temp
+  temp=$(mktemp)
+
+  if grep -q "^$1=" "$root/.env"; then
+    sed -E "s|^$1=.*|$1=$2|" "$root/.env" > "$temp"
+  else
+    { cat "$root/.env" && printf '%s=%s\n' "$1" "$2"; } > "$temp"
+  fi
+
+  cat "$temp" > "$root/.env"
+  rm -f "$temp"
+}
+
+if [ -f "$root/composer.json" ]; then
+  in_clone composer install --no-interaction \
+    || fail 'Composer cannot install the packages of PHP of the repository. Read what it says, above, and then run this script again.'
+  echo 'The packages of PHP of the repository are installed.'
+fi
+
+created_env=''
+wrote_role=''
+
+if [ -f "$root/.env.example" ] && ! [ -e "$root/.env" ]; then
+  cp "$root/.env.example" "$root/.env"
+  created_env=yes
+  echo 'File .env created, from .env.example.'
+fi
+
+# The role that the installer of Laravel leaves in the file .env.example,
+# root, is not one of a Postgres that was just installed: in a file .env that
+# this script created, a role that the server lacks gives its place to the
+# one of this connection. A file .env that the clone already had is yours.
+if [ -n "$created_env" ] && [ -n "$postgres" ] && [ "$(env_value DB_CONNECTION)" = pgsql ] && [[ "$role" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  username=$(env_value DB_USERNAME)
+  known=''
+
+  if [[ "$username" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    known=$(query "SELECT 1 FROM pg_roles WHERE rolname = '$username'" 2>/dev/null || true)
+  fi
+
+  if [ "$known" != 1 ]; then
+    set_env DB_USERNAME "$role"
+    wrote_role="DB_USERNAME=$role"
+
+    # Ubuntu lets a role in through 127.0.0.1 by its password: the one that this script gives to the role that it creates.
+    if [ "$platform" = ubuntu ] && [ -z "$(env_value DB_PASSWORD)" ]; then
+      set_env DB_PASSWORD postgres
+      wrote_role="$wrote_role and DB_PASSWORD=postgres"
+    fi
+
+    echo "In your file .env, $wrote_role: \"${username:-the role of .env.example}\" is not a role of the Postgres of this computer."
+  fi
+fi
+
+if [ -n "$postgres" ] && [ -z "$wrote_role" ]; then
+  echo "The application and the tests connect with the DB_USERNAME of your file .env: use a role of this server, like \"$role\"."
+
+  if [ -n "${CONTRIBUTOR_SETUP_ROLE:-}" ]; then
+    echo "This script created the role \"$CONTRIBUTOR_SETUP_ROLE\", with the password \"postgres\": in your file .env, DB_USERNAME=$CONTRIBUTOR_SETUP_ROLE and DB_PASSWORD=postgres."
+  fi
+fi
+
+# An application of Laravel: its key, and its database of development.
+if [ -f "$root/artisan" ] && [ -f "$root/.env" ] && [ -f "$root/vendor/autoload.php" ]; then
+  # A key that the file .env already has encrypts what the application stored: it is kept.
+  if grep -q '^APP_KEY=' "$root/.env" && [ -z "$(env_value APP_KEY)" ]; then
+    in_clone php artisan key:generate --no-interaction \
+      || fail 'Laravel cannot create the key of the application (APP_KEY) in your file .env. Read what it says, above, and then run this script again.'
+  fi
+
+  # The database that the file .env names is migrated when it is of this
+  # computer: a file of SQLite, or a database of the Postgres that was
+  # verified above. In a server that is not of this computer, nothing is run.
+  migrate=''
+  database=$(env_value DB_DATABASE)
+
+  case $(env_value DB_CONNECTION) in
+    sqlite)
+      migrate=yes
+      ;;
+    pgsql)
+      host=$(env_value DB_HOST)
+      port=$(env_value DB_PORT)
+
+      if [ -n "$postgres" ] && [ -z "$(env_value DB_URL)" ] && [[ "$database" =~ ^[A-Za-z0-9_]+$ ]]; then
+        case ${host:-127.0.0.1}:${port:-5432} in
+          127.0.0.1:5432 | localhost:5432 | ::1:5432) migrate=yes ;;
+        esac
+      fi
+
+      if [ -n "$migrate" ]; then
+        exists=$(query "SELECT 1 FROM pg_database WHERE datname = '$database'" 2>"$problems") \
+          || fail "Postgres $postgres cannot list its databases: $(<"$problems")"
+
+        if [ "$exists" != 1 ]; then
+          problem=$(query "CREATE DATABASE \"$database\"" 2>&1 >/dev/null) \
+            || fail "Postgres $postgres cannot create the database \"$database\", the one of development of your file .env (DB_DATABASE): $problem
+Create it with a user that can, and then run this script again: createdb $database"
+          echo "Database \"$database\" created in Postgres $postgres, for development."
+        fi
+      fi
+      ;;
+  esac
+
+  if [ -n "$migrate" ]; then
+    # With the database of the file .env: a variable that the terminal exports
+    # wins over the file, and the migrations would run in another database.
+    in_clone env -u DB_CONNECTION -u DB_URL -u DB_HOST -u DB_PORT -u DB_DATABASE -u DB_USERNAME -u DB_PASSWORD \
+      php artisan migrate --no-interaction \
+      || fail "Laravel cannot migrate the database of development of your file .env. Read what it says, above: when the server rejects the connection, DB_USERNAME and DB_PASSWORD must be the ones of a role of this server${role:+, like \"$role\"}. Then run this script again."
+    echo 'The database of development is migrated.'
+  else
+    warn 'The migrations were not run: the database of your file .env (DB_CONNECTION, DB_HOST, DB_PORT, DB_DATABASE) is not one that this script reaches on this computer. Run: php artisan migrate'
+  fi
+fi
+
+if [ -f "$root/package.json" ]; then
+  # As the file of the lock says, when the repository has it. The scripts of
+  # the packages do not run on this computer.
+  if [ -f "$root/package-lock.json" ]; then
+    in_clone npm ci --ignore-scripts
+  else
+    in_clone npm install --ignore-scripts
+  fi || fail 'npm cannot install the packages of Node of the repository. Read what it says, above, and then run this script again.'
+
+  in_clone npm run build --if-present \
+    || fail 'npm cannot build the front end of the repository. Read what it says, above, and then run this script again.'
+  echo 'The packages of Node of the repository are installed, and its front end is built.'
+fi
+
+# Homebrew is installed, and the terminal does not find what it installs.
+if [ -n "${CONTRIBUTOR_SETUP_BREW:-}" ]; then
+  warn "Your terminal does not have Homebrew in its PATH, so it does not find what Homebrew installed. Run: echo 'eval \"\$($CONTRIBUTOR_SETUP_BREW shellenv)\"' >> ~/.zprofile, and then open a new terminal."
+fi
+
+echo 'This clone is ready to contribute.'
+
+# How the application starts, when the repository has a command for it. The
+# list of Composer is read whole, before the search: a search that ends at
+# the first line that it finds would close the list while Composer writes it.
+composer_scripts=''
+[ ! -f "$root/composer.json" ] || composer_scripts=$(in_clone composer run-script --list --no-ansi 2>/dev/null || true)
+
+if grep -qE '^[[:space:]]+dev([[:space:]]|$)' <<< "$composer_scripts"; then
+  echo 'To start the application, run: composer run dev'
+elif [ -f "$root/package.json" ] && [[ "$(in_clone npm pkg get scripts.dev 2>/dev/null || true)" == '"'* ]]; then
+  echo 'To start the application, run: npm run dev'
+fi

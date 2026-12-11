@@ -1,0 +1,214 @@
+# Verifies the Laravel application of a pull request: the style of its code
+# (Pint), its static analysis (PHPStan, when the repository configures it),
+# the build of its front end (when it has one) and its tests.
+#
+# The event is pull_request: GitHub runs this workflow as the pull request has
+# it, on the code of the pull request merged into its base branch, with a
+# token that only reads and with no secret. Only an admin changes this file:
+# see the workflow "Protected files".
+#
+# The repository chooses its versions. PHP: the one of the file .php-version,
+# or of the platform of composer.json, and without them the latest stable
+# version. Node: the one of the file .nvmrc, and without it the latest version
+# with long-term support.
+#
+# Postgres: the major version of the file .postgres-version, like 18. With
+# that file, the job starts that version of Postgres on the runner, with
+# Docker, and the tests run against it: the job exports the connection, and a
+# variable of the environment wins over phpunit.xml and over the file .env.
+# Without that file, the job starts no database server, and the tests run
+# with what phpunit.xml sets.
+#
+# The files of the versions come from the pull request. Each one is read as
+# one value, and the version of Postgres, which names the image that Docker
+# runs, must be a number: with anything else, the job fails before it runs
+# anything.
+#
+# A repository without an application passes: it has nothing to verify yet.
+
+name: Laravel
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: laravel-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  laravel:
+    # The ruleset of the main branch requires the check with this name, and
+    # the review with AI waits for it.
+    name: Laravel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find what the repository has
+        id: has
+        run: |
+          set -euo pipefail
+
+          # Whether one of the files exists.
+          has() {
+            for file in "$@"; do
+              if [ -f "$file" ]; then
+                echo true
+                return
+              fi
+            done
+
+            echo false
+          }
+
+          # Without its spaces and its line breaks, a version is one value of the output.
+          node='lts/*'
+
+          if [ -f .nvmrc ]; then
+            node="$(tr -d '[:space:]' < .nvmrc)"
+          fi
+
+          # The major version of Postgres, or nothing without its file. The
+          # file comes from the pull request and its value names the image
+          # that Docker runs: only a number leaves this step.
+          postgres=''
+
+          if [ -f .postgres-version ]; then
+            postgres="$(tr -d '[:space:]' < .postgres-version)"
+
+            if ! [[ "$postgres" =~ ^[1-9][0-9]{0,2}$ ]]; then
+              echo "::error file=.postgres-version::The file .postgres-version must have the major version of Postgres and nothing else, like 18."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "application=$(has artisan)"
+            echo "front_end=$(has package.json)"
+            echo "static_analysis=$(has phpstan.neon phpstan.neon.dist phpstan.dist.neon)"
+            echo "node=$node"
+            echo "postgres=$postgres"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ ! -f artisan ]; then
+            echo "::notice::The repository has no Laravel application yet, which is the file artisan: nothing is verified."
+          fi
+
+      - name: Set up PHP
+        if: steps.has.outputs.application == 'true'
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          coverage: none
+
+      - name: Install the PHP packages
+        if: steps.has.outputs.application == 'true'
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Verify the style of the code (vendor/bin/pint --test)
+        if: steps.has.outputs.application == 'true'
+        run: vendor/bin/pint --test
+
+      - name: Analyse the code (vendor/bin/phpstan analyse)
+        if: steps.has.outputs.application == 'true' && steps.has.outputs.static_analysis == 'true'
+        run: vendor/bin/phpstan analyse --no-progress --memory-limit=1G
+
+      - name: Set up Node
+        if: steps.has.outputs.application == 'true' && steps.has.outputs.front_end == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.has.outputs.node }}
+
+      - name: Build the front end (npm run build)
+        if: steps.has.outputs.application == 'true' && steps.has.outputs.front_end == 'true'
+        # npm ci installs what the lock file says, and needs it.
+        run: |
+          set -euo pipefail
+
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+          npm run build --if-present
+
+      - name: Start Postgres (docker run postgres)
+        if: steps.has.outputs.application == 'true' && steps.has.outputs.postgres != ''
+        # The official image, at the major version that the repository chose.
+        # The user, the password and the database are fixed values, written
+        # here on purpose: they are of a server that lives for this job and
+        # that only this runner reaches, so they are not secrets.
+        env:
+          POSTGRES_VERSION: ${{ steps.has.outputs.postgres }}
+          POSTGRES_USER: testing
+          POSTGRES_PASSWORD: testing
+          POSTGRES_DB: testing
+        run: |
+          set -euo pipefail
+
+          # Docker takes the three POSTGRES_ values from the environment of this step.
+          if ! docker run --detach --name postgres --publish 127.0.0.1:5432:5432 \
+            --env POSTGRES_USER --env POSTGRES_PASSWORD --env POSTGRES_DB \
+            "postgres:$POSTGRES_VERSION" > /dev/null; then
+            echo "::error file=.postgres-version::Docker could not start the image postgres:$POSTGRES_VERSION. The file .postgres-version must have a major version of Postgres that exists, like 18."
+            exit 1
+          fi
+
+          # The image first starts a server that only it reaches, to create
+          # the user and the database, and then the real one. Only the real
+          # one answers on the address 127.0.0.1.
+          ready=false
+
+          for _ in $(seq 1 60); do
+            if docker exec postgres pg_isready --quiet --host 127.0.0.1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" > /dev/null 2>&1; then
+              ready=true
+              break
+            fi
+
+            sleep 1
+          done
+
+          if [ "$ready" != true ]; then
+            docker logs postgres || true
+            echo "::error::Postgres $POSTGRES_VERSION did not accept connections after 60 seconds. Its log is above."
+            exit 1
+          fi
+
+          # For the steps that follow: the tests connect to this server.
+          {
+            echo "DB_CONNECTION=pgsql"
+            echo "DB_HOST=127.0.0.1"
+            echo "DB_PORT=5432"
+            echo "DB_DATABASE=$POSTGRES_DB"
+            echo "DB_USERNAME=$POSTGRES_USER"
+            echo "DB_PASSWORD=$POSTGRES_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          echo "Postgres $POSTGRES_VERSION accepts connections."
+
+      - name: Run the tests (php artisan test)
+        if: steps.has.outputs.application == 'true'
+        # The tests need the file .env and its key, as on a computer. With
+        # Postgres, their connection is in the environment since the step above.
+        run: |
+          set -euo pipefail
+
+          if [ ! -f .env ]; then
+            cp .env.example .env
+          fi
+
+          php artisan key:generate
+          php artisan test
+
+      - name: Say what to do with a failure
+        if: failure()
+        run: |
+          echo "::error::The step that failed shows why, in the log of this job. To run the same on your computer, see \"El check de la tecnología\" in .github/CONTRIBUTING.md."

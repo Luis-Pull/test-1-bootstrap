@@ -1,0 +1,47 @@
+# Verifies that the title of a pull request follows Conventional Commits. With
+# squash merge, the title is the message of the commit merged into the main
+# branch.
+#
+# The title is received as data, in an environment variable, and no code of the
+# pull request is checked out or executed.
+
+name: Pull request title
+
+on:
+  pull_request:
+    # ready_for_review: the review with AI starts when this workflow completes,
+    # and it skips a draft.
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: pull-request-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    # The ruleset of the main branch requires the check with this name.
+    name: Pull request title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the title of the pull request
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [^[:space:]].*$'
+
+          # The title that the button "Revert" of GitHub writes, as Git writes
+          # the message of a revert.
+          revert='^Revert ".+"$'
+
+          if [[ $TITLE =~ $pattern || $TITLE =~ $revert ]]; then
+            echo "The title of the pull request follows Conventional Commits."
+            exit 0
+          fi
+
+          echo "::error::The title must follow Conventional Commits: <type>(<optional scope>): <description>. Example: \"feat: add the login page\". Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert. A scope has only lowercase letters without accents, digits, dots, hyphens, underscores and slashes."
+          exit 1

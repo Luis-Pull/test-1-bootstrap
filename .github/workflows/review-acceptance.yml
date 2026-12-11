@@ -1,0 +1,69 @@
+# Accepts the result of the review of a pull request, for an admin of the
+# repository: the status "Pull request review" of its head commit passes.
+#
+# The ruleset of the main branch requires that status, and nobody bypasses it.
+# An admin accepts a result with a comment of the pull request that says only
+# /accept: a review that is wrong, a review that did not complete, or a
+# pull request that the AI does not review, like one of Dependabot. Only the
+# head commit that the pull request had when the admin commented is accepted.
+#
+# The event is issue_comment: GitHub runs this workflow and the scripts of
+# .github/review as the main branch has them, never as the pull request has
+# them. Nothing of the pull request is checked out or run.
+
+name: Pull request review acceptance
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  acceptance:
+    name: Acceptance
+    # A comment of a pull request that says the command, alone or with a
+    # space or a line break after it: no other comment starts this job, which
+    # has a token that writes, or takes a place in its concurrency group. An
+    # expression cannot tell what follows that space or that line break: the
+    # script accepts only the command alone, of an admin. fromJSON writes the
+    # line breaks, which an expression has no way to write.
+    if: >-
+      github.event.issue.pull_request && (
+        github.event.comment.body == '/accept'
+        || startsWith(github.event.comment.body, '/accept ')
+        || startsWith(github.event.comment.body, fromJSON('"/accept\n"'))
+        || startsWith(github.event.comment.body, fromJSON('"/accept\r"'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One acceptance at a time for a pull request.
+    concurrency:
+      group: pull-request-review-acceptance-${{ github.event.issue.number }}
+    permissions:
+      contents: read
+      checks: read
+      # To tell whether the run of a review that was left as one that runs has ended.
+      actions: read
+      # To answer in the pull request.
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      - name: Check out the scripts of the review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/review
+          persist-credentials: false
+
+      - name: Accept the result of the review
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REVIEW_LANGUAGE: ${{ vars.AI_REVIEW_LANGUAGE }}
+        with:
+          # A failure of the API of GitHub that passes is tried again.
+          retries: 3
+          script: |
+            const folder = `${process.env.GITHUB_WORKSPACE}/.github/review`;
+
+            await require(`${folder}/acceptance.cjs`)({ github, context, core, env: process.env });
