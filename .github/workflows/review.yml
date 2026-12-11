@@ -1,0 +1,185 @@
+# Reviews a pull request with AI when its required checks have passed, and
+# hands a clean review over to a person. The result is a comment of the pull
+# request and the status "Pull request review" of its head commit.
+#
+# The review starts when the workflows below complete, never before: nothing
+# is sent to the AI provider, and nothing is paid, for a pull request with a
+# check that fails, like a title that is not valid or a secret in a commit.
+# When the check passes later, the review starts then. The review waits for
+# the checks of these workflows only: a check that the repository adds does
+# not delay the review and does not stop it. The last workflows of the list
+# are the ones of the technologies: a repository has the one of its
+# technology, or none, and a name without a workflow starts nothing.
+#
+# The job "Gate" decides whether the pull request is reviewed now: a revision
+# is reviewed once. The job "Analysis" sends the changed files to the AI
+# provider, with one request. It does not build or run the project, and it
+# cannot write to the repository. The job "Result" publishes the review and
+# requests the review of the person: it can write to the pull request, and it
+# never sees the API key.
+#
+# The event is workflow_run: GitHub runs this workflow and the scripts of
+# .github/review as the main branch has them, never as the pull request has
+# them. A pull request cannot change the code that holds the API key or the
+# code that writes to the pull request. That is safe here because the review
+# never checks out or runs the code of the pull request: it reads the changed
+# files as text, through the API of GitHub. A change of the review takes
+# effect when it is merged. The jobs of this workflow are not checks of the
+# pull request: its runs show in the tab Actions.
+#
+# To review a revision again, run its run of this workflow again.
+#
+# No provider is named here. The driver of the provider is the file that
+# .github/review/driver.cjs points to.
+
+name: Pull request review
+
+on:
+  workflow_run:
+    workflows: [Protected files, Pull request title, Secret detection, Go, Laravel, Rust, Vue]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Gate
+    # The events of the workflows of the pull requests.
+    if: contains(fromJSON('["pull_request", "pull_request_target"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One gate at a time for a branch: two workflows that complete together do
+    # not start two reviews.
+    concurrency:
+      group: pull-request-review-gate-${{ github.event.workflow_run.head_branch }}
+    permissions:
+      contents: read
+      checks: read
+      # To tell whether the run of a review that was left as one that runs has ended.
+      actions: read
+      # To request the review of the person for a revision that is already reviewed.
+      pull-requests: write
+      statuses: write
+    outputs:
+      number: ${{ steps.gate.outputs.number }}
+      head: ${{ steps.gate.outputs.head }}
+      base: ${{ steps.gate.outputs.base }}
+    steps:
+      - name: Check out the scripts of the review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/review
+          persist-credentials: false
+
+      - name: Decide whether the pull request is reviewed now
+        id: gate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REVIEW_HUMAN: ${{ vars.REVIEW_HUMAN_REVIEWER }}
+          REVIEW_LANGUAGE: ${{ vars.AI_REVIEW_LANGUAGE }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          # A failure of the API of GitHub that passes is tried again.
+          retries: 3
+          script: |
+            const folder = `${process.env.GITHUB_WORKSPACE}/.github/review`;
+
+            await require(`${folder}/gate.cjs`)({ github, context, core, env: process.env });
+
+  analysis:
+    name: Analysis
+    needs: gate
+    if: needs.gate.outputs.number != ''
+    # The API key is a secret of this environment, which only the main branch
+    # can use: a workflow of another branch, or of a pull request, cannot read
+    # it. This workflow can, because it runs as the main branch.
+    environment: ai-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A new revision of the pull request cancels the review of the previous one.
+    concurrency:
+      group: pull-request-review-${{ needs.gate.outputs.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      review: ${{ steps.analysis.outputs.review }}
+      conclusion: ${{ steps.analysis.outputs.conclusion }}
+      reason: ${{ steps.analysis.outputs.reason }}
+    steps:
+      - name: Check out the scripts of the review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/review
+          persist-credentials: false
+
+      - name: Review the pull request
+        id: analysis
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          # The secret holds the API key of the AI provider of the repository,
+          # for any use. Here it is the key of the review.
+          REVIEW_KEY: ${{ secrets.AI_API_KEY }}
+          REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+          REVIEW_INPUT_USD_PER_MTOK: ${{ vars.AI_REVIEW_INPUT_USD_PER_MTOK }}
+          REVIEW_OUTPUT_USD_PER_MTOK: ${{ vars.AI_REVIEW_OUTPUT_USD_PER_MTOK }}
+          REVIEW_LANGUAGE: ${{ vars.AI_REVIEW_LANGUAGE }}
+          PULL_NUMBER: ${{ needs.gate.outputs.number }}
+          EXPECTED_HEAD: ${{ needs.gate.outputs.head }}
+          EXPECTED_BASE: ${{ needs.gate.outputs.base }}
+        with:
+          # A failure of the API of GitHub that passes is tried again.
+          retries: 3
+          script: |
+            const folder = `${process.env.GITHUB_WORKSPACE}/.github/review`;
+
+            await require(`${folder}/analysis.cjs`)({
+              github, context, core, driver: require(`${folder}/driver.cjs`), env: process.env,
+            });
+
+  result:
+    name: Result
+    needs: [gate, analysis]
+    # A review that a new revision cancelled publishes nothing. A review that
+    # failed is reported.
+    if: ${{ !cancelled() && needs.gate.outputs.number != '' && needs.analysis.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One result at a time for a pull request: two revisions do not write the
+    # comment together.
+    concurrency:
+      group: pull-request-review-result-${{ needs.gate.outputs.number }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      - name: Check out the scripts of the review
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/review
+          persist-credentials: false
+
+      - name: Publish the review
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ANALYSIS_REVIEW: ${{ needs.analysis.outputs.review }}
+          ANALYSIS_CONCLUSION: ${{ needs.analysis.outputs.conclusion }}
+          ANALYSIS_REASON: ${{ needs.analysis.outputs.reason }}
+          ANALYSIS_JOB: ${{ needs.analysis.result }}
+          PULL_NUMBER: ${{ needs.gate.outputs.number }}
+          EXPECTED_HEAD: ${{ needs.gate.outputs.head }}
+          EXPECTED_BASE: ${{ needs.gate.outputs.base }}
+          # The person who reviews after the AI. Without one, nobody is notified.
+          REVIEW_HUMAN: ${{ vars.REVIEW_HUMAN_REVIEWER }}
+          REVIEW_LANGUAGE: ${{ vars.AI_REVIEW_LANGUAGE }}
+        with:
+          # A failure of the API of GitHub that passes is tried again.
+          retries: 3
+          script: |
+            const folder = `${process.env.GITHUB_WORKSPACE}/.github/review`;
+
+            await require(`${folder}/result.cjs`)({ github, context, core, env: process.env });

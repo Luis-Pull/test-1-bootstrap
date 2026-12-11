@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+#
+# Rejects a commit whose staged changes contain a secret (gitleaks), before the
+# secret leaves the computer. The check Secret detection applies the same rules
+# to the pull request.
+#
+# bin/contributor-setup enables the hooks of this folder in the clone.
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Git runs the hooks of this folder only, so the other pre-commit hooks of the
+# contributor are run first: the global one, and the one of the clone.
+run() {
+  if [ -x "$1" ] && ! [ "$1" -ef "$0" ]; then
+    "$1"
+  fi
+}
+
+global_hooks=$(git config --global --includes --type=path core.hooksPath || true)
+
+if [ -n "$global_hooks" ]; then
+  run "$global_hooks/pre-commit"
+fi
+
+run "$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-commit"
+
+# A graphical client of Git does not have the PATH of the terminal, and may not
+# find gitleaks: bin/contributor-setup stored where it is.
+gitleaks=$(command -v gitleaks || git config --local --type=path hooks.gitleaks || true)
+
+if [ -z "$gitleaks" ] || ! [ -x "$gitleaks" ]; then
+  echo 'pre-commit: gitleaks is not installed, so the commit cannot be verified. Run: brew install gitleaks, and then bin/contributor-setup' >&2
+  exit 1
+fi
+
+# --verbose names the file and the line of each secret found.
+if ! "$gitleaks" git --pre-commit --staged --redact --no-banner --verbose; then
+  echo 'pre-commit: the commit is rejected: its changes contain a secret, named above. What to do, for a real secret and for a false positive: see "Si se encuentra un secreto" in .github/CONTRIBUTING.md' >&2
+  exit 1
+fi

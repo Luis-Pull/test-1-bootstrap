@@ -1,0 +1,35 @@
+'use strict';
+
+// Spanish. See en.cjs.
+module.exports = {
+  name: 'Spanish',
+  title: 'Revisión del pull request',
+  commit: 'Commit',
+  notCompleted: 'La revisión de este commit no se completó. No está listo para la revisión humana.',
+  analysisFailed: 'La revisión con IA no se completó. El job "Analysis" de esta ejecución muestra el motivo.',
+  invalidReview: 'La revisión falta, no es válida o pertenece a otra revisión del pull request.',
+  needsContext: 'La IA necesita más contexto para completar la revisión.',
+  handoffFailed: 'No se pudo entregar la revisión al revisor.',
+  noFindings: 'Sin observaciones en esta revisión.',
+  lowOnly: 'Sin observaciones bloqueantes. Las observaciones de severidad baja son informativas:',
+  manual: 'La IA no revisa este pull request: necesita la revisión de una persona.',
+  omitted: 'La IA no revisó estos archivos. Quedan para la persona que revisa:',
+  omissions: {
+    lock: 'archivo de bloqueo de un gestor de paquetes',
+    binary: 'archivo binario',
+    large: 'más de 200 KB',
+    link: 'enlace simbólico o submódulo',
+  },
+  truncated: 'La revisión es demasiado larga para un comentario: el resto no se muestra.',
+  statusRunning: 'La revisión con IA está en curso.',
+  statusClean: 'Sin observaciones bloqueantes.',
+  statusFindings: 'La revisión tiene observaciones por resolver.',
+  statusNotCompleted: 'La revisión no se completó.',
+  statusManual: 'Necesita la revisión de una persona.',
+  statusAccepted: 'Aceptada por',
+  acceptance: 'El pull request no se puede mergear con este resultado. Un admin del repositorio puede aceptarlo con un comentario que diga solo `/accept`.',
+  acceptanceOnlyAdmin: 'Solo un admin del repositorio acepta el resultado de la revisión.',
+  acceptanceChanged: 'El último commit del pull request es posterior al comentario, o sus checks no han empezado: no se acepta. Revísalo y comenta de nuevo.',
+  acceptanceRunning: 'La revisión de este commit está en curso: espera su resultado y comenta de nuevo.',
+  severities: { critical: 'crítica', high: 'alta', medium: 'media', low: 'baja' },
+};
