@@ -1,0 +1,15 @@
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: max
+
+    paths:
+        - app
+        - bootstrap
+        - config
+        - database
+        - routes
+
+    excludePaths:
+        - bootstrap/cache
